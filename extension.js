@@ -704,6 +704,10 @@ class ZoomGrid {
     // (login/estensioni del browser...). Piccola ma di un programma nuovo
     // (es. Office tool) = finestra vera: entra in griglia.
     _looksPopup(w) {
+        // terminali e finestre principali dei browser (ruolo "browser", Electron
+        // "browser-window") non sono mai popup, anche se piccole: un terminale
+        // nuovo 80×24 deve entrare in griglia. I popup veri hanno ruolo "pop-up".
+        if (isTerminal(w) || /^browser/i.test(w.get_role() || '')) return false;
         const f = w.get_frame_rect(), wa = workArea(w.get_monitor());
         if (!(f.width < wa.width * POPUP_MAX_W && f.height < wa.height * POPUP_MAX_H)) return false;
         const cls = w.get_wm_class();
