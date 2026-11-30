@@ -54,6 +54,14 @@ const POPUP_MAX_H = 0.5;        // ...e più bassa di così = popup: resta fuori
 const BAR_HIDE_MS = 80;        // ritardo prima di nascondere la barra (passaggio miniatura -> barra)
 
 const MAX_BOTH = Meta.MaximizeFlags.BOTH;
+// Brave/Chrome con la barra disegnata da loro: dopo un cambio di grandezza
+// (massimizza, tutto schermo, ridimensiona) la barra delle tab non risponde
+// ai click finché la finestra non perde e riprende il focus. Lo facciamo noi:
+// il focus va al desktop e torna al browser. Togliere il focus "a nessuno"
+// (unset_input_focus) NON basta: provato, la barra resta bloccata.
+const BROWSER_RE = /brave|chrom/i;
+const BROWSER_REFOCUS_MS = 400; // attesa dopo l'ultimo cambio di grandezza
+const BROWSER_REFOCUS_GAP_MS = 15;  // focus al desktop per tanto, poi ridato (100 = lampeggio visibile; 0 non basta)
 
 function isTerminal(w) {
     const cls = `${w.get_wm_class() || ''} ${w.get_wm_class_instance() || ''}`;
@@ -458,6 +466,8 @@ class ZoomGrid {
         this.prefSignals = new Map(); // 'unmanaged' per dimenticare le due scelte
         this.fill = FILL_DEFAULT;    // modo Riempi (Super+F)
         this.fillOrig = new Map();   // finestra -> grandezza prima del modo Riempi (si rimette all'uscita)
+        this.browserSignals = new Map(); // finestre Brave/Chrome -> segnali per il rimedio del focus
+        this.browserTimers = new Map();  // finestra -> timer del rimedio
     }
 
     enable() {
@@ -479,7 +489,9 @@ class ZoomGrid {
         // sopra la griglia a grandezza vera e la griglia non si muove; grande =
         // entra nella griglia e diventa la finestra attiva. Finché non è
         // classificata (300 ms) la griglia non la vede.
+        for (const a of global.get_window_actors()) this._trackBrowser(a.get_meta_window());
         this._connect(global.display, 'window-created', (_d, w) => {
+            this._trackBrowser(w);
             if (!this.active) return;
             this._trackFree(w);
             this._ignoreFocus(1500);
@@ -519,6 +531,7 @@ class ZoomGrid {
         Main.keybindingManager.removeHotKey('zoomgrid-toggle-all');
         for (const [obj, id] of this.signals) obj.disconnect(id);
         this.signals = [];
+        for (const w of [...this.browserSignals.keys()]) this._untrackBrowser(w);
         for (const [w, id] of this.prefSignals) { try { w.disconnect(id); } catch (e) {} }
         this.prefSignals.clear();
         this.portrait.clear();
@@ -963,6 +976,17 @@ class ZoomGrid {
             this.soloMon = w.get_monitor();
         }
         this._relayout();
+    }
+
+    // 🗕: riduce a icona ed esce dalla griglia. Torna con l'angolo/tasto che
+    // mostra anche le finestre ridotte (overlook-toggle --all, Super+Shift+G).
+    _minimizeWindow(w) {
+        if (this.wasMinimized) this.wasMinimized.delete(w);
+        if (this.solo === w) this.solo = null;
+        if (this.swapFrom === w) this.swapFrom = null;
+        if (this.activeWin === w) this.activeWin = null;
+        this.selected = this.selected.filter(x => x !== w);
+        this._reMinimize([w]);   // notify::minimized rifà la griglia
     }
 
     _closeWindow(w) {
@@ -1471,6 +1495,7 @@ class ZoomGrid {
         };
         const wt = this._weight(w);
         add('✕', 'zoomgrid-bar-close', () => this._closeWindow(w));
+        add('🗕', '', () => this._minimizeWindow(w));
         add(this._isPortrait(w) ? '▭' : '▯', '', () => this._toggleOrientation(w));
         add('−', '', () => this._changeWeight(w, -1));
         if (WEIGHT_LABEL[wt]) bar.add_child(new St.Label({ style_class: 'zoomgrid-bar-weight', text: WEIGHT_LABEL[wt] }));
@@ -1804,6 +1829,56 @@ class ZoomGrid {
             return;
         }
         if (w && w !== this.activeWin && this.scaled.has(w)) this.setActive(w);
+    }
+
+    // ---------- rimedio Brave/Chrome ----------
+    // Fuori dalla griglia, quando una finestra del browser con il focus
+    // cambia grandezza, le togliamo il focus e glielo ridiamo (come farebbe
+    // l'utente a mano): così la barra delle tab torna a rispondere.
+
+    _trackBrowser(w) {
+        if (!w || this.browserSignals.has(w)) return;
+        if (w.get_window_type() !== Meta.WindowType.NORMAL) return;
+        if (!BROWSER_RE.test(w.get_wm_class() || '')) return;
+        this.browserSignals.set(w, [
+            w.connect('size-changed', () => this._queueBrowserRefocus(w)),
+            w.connect('unmanaged', () => this._untrackBrowser(w)),
+        ]);
+    }
+
+    _untrackBrowser(w) {
+        const ids = this.browserSignals.get(w);
+        if (ids) for (const id of ids) { try { w.disconnect(id); } catch (e) {} }
+        this.browserSignals.delete(w);
+        const t = this.browserTimers.get(w);
+        if (t) GLib.source_remove(t);
+        this.browserTimers.delete(w);
+    }
+
+    _queueBrowserRefocus(w) {
+        if (this.active) return;
+        const old = this.browserTimers.get(w);
+        if (old) GLib.source_remove(old);
+        this.browserTimers.set(w, GLib.timeout_add(GLib.PRIORITY_DEFAULT, BROWSER_REFOCUS_MS, () => {
+            this.browserTimers.delete(w);
+            if (!this.browserSignals.has(w)) return GLib.SOURCE_REMOVE;
+            // ancora in trascinamento/ridimensionamento: riprova dopo
+            const op = global.display.get_grab_op ? global.display.get_grab_op() : Meta.GrabOp.NONE;
+            if (op !== Meta.GrabOp.NONE) { this._queueBrowserRefocus(w); return GLib.SOURCE_REMOVE; }
+            if (this.active || w.minimized || global.display.focus_window !== w) return GLib.SOURCE_REMOVE;
+            const desk = global.get_window_actors().map(a => a.get_meta_window())
+                .find(d => d && d.get_window_type() === Meta.WindowType.DESKTOP);
+            if (desk) Main.activateWindow(desk);
+            else global.display.unset_input_focus(global.get_current_time());
+            GLib.timeout_add(GLib.PRIORITY_DEFAULT, BROWSER_REFOCUS_GAP_MS, () => {
+                // se nel frattempo l'utente ha scelto un'altra finestra, lasciala
+                const f = global.display.focus_window;
+                if (this.browserSignals.has(w) && !w.minimized && (!f || f === w || f === desk))
+                    Main.activateWindow(w);
+                return GLib.SOURCE_REMOVE;
+            });
+            return GLib.SOURCE_REMOVE;
+        }));
     }
 
     _ignoreFocus(ms) {

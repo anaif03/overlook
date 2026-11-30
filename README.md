@@ -13,7 +13,7 @@ A permanent "zoomed-out desktop" for Cinnamon: every window is shown as a **live
 |---|---|
 | Click a thumbnail | Select it: the real window is put exactly in its cell at normal size (blue border, bar always shown), so the mouse works as usual – select text, drag, hover, right-click menus and dialogs. Click an empty area and it becomes a thumbnail again |
 | Double-click a thumbnail, or the ⛶ button | Show that window full screen |
-| Hover a thumbnail | Shows a small bar on its top edge: **✕** close · **▯ / ▭** portrait ↔ landscape · **− / +** less / more important (½, 1, ×2, ×3: the grid gives important windows more space; with two windows ×2 takes about 80%) · **⇄** swap places with another thumbnail: click ⇄, then click the other thumbnail (any monitor); ⇄ again or a click on an empty area cancels. Only the two windows trade cells: every other thumbnail stays exactly where it is (cells are recomputed when a window opens or closes, or with − / +, ▯ / ▭, ▣, `Super+F`). Swapped places are kept until `Super+Tab` · **▣** give this window its whole monitor while staying in the grid (the other thumbnails move to the other monitors; ▣ again to undo). Swapping with ⇄ into the ▣ place gives the whole monitor to the incoming window; its real window moves to that monitor and goes back when you leave the grid · **⛶** full screen |
+| Hover a thumbnail | Shows a small bar on its top edge: **✕** close · **🗕** minimize (the window leaves the grid; the corner/key that also shows minimized windows, `overlook-toggle --all` / `Super+Shift+G`, brings it back) · **▯ / ▭** portrait ↔ landscape · **− / +** less / more important (½, 1, ×2, ×3: the grid gives important windows more space; with two windows ×2 takes about 80%) · **⇄** swap places with another thumbnail: click ⇄, then click the other thumbnail (any monitor); ⇄ again or a click on an empty area cancels. Only the two windows trade cells: every other thumbnail stays exactly where it is (cells are recomputed when a window opens or closes, or with − / +, ▯ / ▭, ▣, `Super+F`). Swapped places are kept until `Super+Tab` · **▣** give this window its whole monitor while staying in the grid (the other thumbnails move to the other monitors; ▣ again to undo). Swapping with ⇄ into the ▣ place gives the whole monitor to the incoming window; its real window moves to that monitor and goes back when you leave the grid · **⛶** full screen |
 | Ctrl+click two thumbnails | Put them side by side |
 | Click an empty area | Deselect |
 | Hot corner (you choose which, see below) | Enter the grid / deselect |
@@ -53,6 +53,7 @@ Tested on Linux Mint 22.3, Cinnamon 6.6, X11.
 - Context menus and popups open at their real size and position.
 - Desktop icons are not clickable while the grid is active.
 - X11 only (Wayland untested).
+- Brave/Chrome (own title bar): after a window is maximized, made full screen or resized, its tab bar can stop taking clicks until the window loses and regains focus (happens even without Overlook). Outside the grid Overlook does this for you: 400 ms after the last size change the focus goes to the desktop for 15 ms and back to the browser.
 
 ## License
 
