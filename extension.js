@@ -24,7 +24,8 @@ const ANIM_MS = 220;            // durata animazione zoom
 const MAX_SCALE = 0.8;          // zoom massimo se c'è una sola finestra sul monitor
 const TERMINAL_RATIOS = [0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95]; // proporzioni verticali provate per i terminali
 const DOUBLE_CLICK_MS = 280;
-const AWAY_MAX_SCALE = 1.6;   // ingrandimento massimo di una miniatura fuori dal suo monitor
+const AWAY_MAX_SCALE = 1.6;
+const PIN_MIN_FREE = 0.15;      // 📌: monitor con meno spazio libero di così non prende miniature   // ingrandimento massimo di una miniatura fuori dal suo monitor
 const LOOP_MAX = 6;            // ricalcoli causati da cambi delle finestre...
 const LOOP_WINDOW_MS = 5000;   // ...in questo tempo = loop
 const LOOP_PAUSE_MS = 10000;   // e per tanto smettiamo di inseguirle
@@ -100,6 +101,27 @@ function canResize(w) {
 
 function workArea(monitorIndex) {
     return global.workspace_manager.get_active_workspace().get_work_area_for_monitor(monitorIndex);
+}
+
+// Parte più grande dell'area che resta libera togliendo i rettangoli rects
+// (finestre fissate con 📌): a ogni rettangolo che la tocca si tiene la
+// striscia più grande tra sinistra, destra, sopra e sotto.
+function freeArea(area, rects) {
+    let a = { x: area.x, y: area.y, width: area.width, height: area.height };
+    for (const r of rects) {
+        const ix = Math.max(a.x, r.x), iy = Math.max(a.y, r.y);
+        const ix2 = Math.min(a.x + a.width, r.x + r.width), iy2 = Math.min(a.y + a.height, r.y + r.height);
+        if (ix2 <= ix || iy2 <= iy) continue;
+        const c = [
+            { x: a.x, y: a.y, width: ix - a.x, height: a.height },
+            { x: ix2, y: a.y, width: a.x + a.width - ix2, height: a.height },
+            { x: a.x, y: a.y, width: a.width, height: iy - a.y },
+            { x: a.x, y: iy2, width: a.width, height: a.y + a.height - iy2 },
+        ].filter(q => q.width > 0 && q.height > 0);
+        if (!c.length) return null;
+        a = c.reduce((b, q) => q.width * q.height > b.width * b.height ? q : b);
+    }
+    return a;
 }
 
 // ---------- layout ----------
@@ -490,6 +512,8 @@ class ZoomGrid {
         this.spread = true;          // distribuisci le miniature su tutti i monitor
         this.toast = null;
         this.portrait = new Map();   // finestra -> verticale sì/no scelto con la barra
+        this.pinned = new Set();     // finestre fissate con 📌: fuori dalla griglia, vere, ferme
+        this.pinnedLaid = new Set(); // quelle fissate viste dall'ultimo ricalcolo
         this.weight = new Map();     // finestra -> importanza scelta con − / +
         this.landscapeGeom = new Map(); // finestra -> grandezza prima di passare a ▯
         this.pinMon = new Map();     // finestra -> monitor della miniatura scelto con ⇄
@@ -775,6 +799,7 @@ class ZoomGrid {
                 !w.is_skip_taskbar() && !w.minimized &&
                 // dialoghi dichiarati come finestre normali, popup, appena aperte
                 !w.get_transient_for() && !this.popups.has(w) && !this.pending.has(w) &&
+                !this.pinned.has(w) &&
                 (w.get_workspace() === ws || w.is_on_all_workspaces()))
             .sort((a, b) => a.get_stable_sequence() - b.get_stable_sequence());
     }
@@ -839,6 +864,7 @@ class ZoomGrid {
             this.pinMon.delete(w);
             this.rank.delete(w);
             this.fillOrig.delete(w);
+            this.pinned.delete(w);
         }));
     }
 
@@ -1046,6 +1072,53 @@ class ZoomGrid {
         this._relayout();
     }
 
+    // 📌: la finestra esce dalla griglia e resta vera, ferma dove si vede e
+    // grande come si vede (una miniatura diventa la finestra vera al suo
+    // posto). Le miniature si dispongono nello spazio libero accanto.
+    // Vale finché la finestra resta aperta, anche uscendo dalla griglia.
+    // Di nuovo 📌 = torna in griglia.
+    _togglePin(w) {
+        this.cells = null;
+        if (this.pinned.has(w)) {
+            this.pinned.delete(w);
+            this._queueRelayout(SETTLE_MS, true);
+            return;
+        }
+        this._rememberWindow(w);
+        const actor = w.get_compositor_private();
+        let r = null;
+        if (actor && this.scaled.has(w) && w !== this.activeWin) {
+            // miniatura: rettangolo visibile della finestra (senza ombre)
+            const f = w.get_frame_rect(), b = w.get_buffer_rect();
+            const [ax, ay] = actor.get_transformed_position();
+            const sx = actor.scale_x || 1, sy = actor.scale_y || 1;
+            r = { x: Math.round(ax + (f.x - b.x) * sx), y: Math.round(ay + (f.y - b.y) * sy),
+                  width: Math.round(f.width * sx), height: Math.round(f.height * sy) };
+        }
+        this.pinned.add(w);
+        this.fillOrig.delete(w);           // all'uscita resta dove l'hai fissata
+        if (this.solo === w) this.solo = null;
+        if (this.swapFrom === w) this.swapFrom = null;
+        if (this.activeWin === w) this.activeWin = null;
+        this.selected = this.selected.filter(x => x !== w);
+        if (this.scaled.has(w)) { this._resetActor(w); this.scaled.delete(w); }
+        if (r) {
+            this.ignoreMaxUntil = Math.max(this.ignoreMaxUntil, Date.now() + 1500);
+            if (w.get_maximized()) w.unmaximize(MAX_BOTH);
+            w.move_resize_frame(true, r.x, r.y, r.width, r.height);
+            w.move_frame(true, r.x, r.y);   // vedi _placeReal
+        }
+        w.raise();
+        this._relayout();
+    }
+
+    // Finestre fissate visibili adesso (workspace attivo, non ridotte).
+    _pinnedWins() {
+        const ws = global.workspace_manager.get_active_workspace();
+        return [...this.pinned].filter(w => w.get_compositor_private() && !w.minimized &&
+            (w.get_workspace() === ws || w.is_on_all_workspaces()));
+    }
+
     // 🗕: riduce a icona ed esce dalla griglia. Torna con l'angolo/tasto che
     // mostra anche le finestre ridotte (overlook-toggle --all, Super+Shift+G).
     _minimizeWindow(w) {
@@ -1121,13 +1194,30 @@ class ZoomGrid {
             }
             items.push(it);
         }
-        const allMons = Main.layoutManager.monitors.map(mon => mon.index);
+        const monAll = Main.layoutManager.monitors.map(mon => mon.index);
+        // 📌: le miniature vanno nello spazio libero accanto alle finestre
+        // fissate; un monitor coperto quasi tutto non prende miniature
+        const pinWins = this._pinnedWins();
+        this.pinnedLaid = new Set(pinWins);
+        const pinRects = pinWins.map(w => w.get_frame_rect());
+        const gridAreas = new Map();
+        for (const m of monAll) {
+            const wa = workArea(m);
+            const fa = freeArea(wa, pinRects);
+            gridAreas.set(m, fa && fa.width * fa.height >= PIN_MIN_FREE * wa.width * wa.height ? fa : null);
+        }
+        let allMons = monAll.filter(m => gridAreas.get(m));
+        if (!allMons.length) {   // tutto coperto: miniature dove possono
+            allMons = monAll;
+            for (const m of monAll) gridAreas.set(m, workArea(m));
+        }
+        const pinBlocked = allMons.length < monAll.length;
         // ▣: un monitor tutto per una finestra, le altre sugli altri
         const soloIt = this.solo && allMons.length > 1 && allMons.includes(this.soloMon)
             ? items.find(it => it.win === this.solo) : null;
         const monitors = soloIt ? allMons.filter(m => m !== this.soloMon) : allMons;
         const rest = soloIt ? items.filter(it => it !== soloIt) : items;
-        const assign = this.spread || soloIt ? distribute(rest, monitors) : null;
+        const assign = this.spread || soloIt || pinBlocked ? distribute(rest, monitors) : null;
         const byMon = new Map();
         if (soloIt) byMon.set(this.soloMon, [soloIt]);
         for (const it of rest) {
@@ -1178,7 +1268,7 @@ class ZoomGrid {
             }
             const area = workArea(m);
             const overlay = this.overlays.find(o => o._monitor === m);
-            const gridItems = items, gridArea = area, margin = MARGIN;
+            const gridItems = items, gridArea = gridAreas.get(m) || area, margin = MARGIN;
             const monX = (Main.layoutManager.monitors[m] || { x: 0 }).x;
             const addSeq = () => { for (const it of gridItems) seq.push({ w: it.win, mon: m, key: [monX, m, it.order || 0], rect: { ...it.rect }, order: it.order || 0 }); };
             // spazio vuoto: click = deseleziona; buco sulla finestra attiva (vera)
@@ -1264,6 +1354,20 @@ class ZoomGrid {
         }
         const cmp = (a, b) => a.key[0] - b.key[0] || a.key[1] - b.key[1] || a.key[2] - b.key[2];
         this.seq = seq.sort(cmp);
+        // finestre fissate: bordo e barra sempre visibile
+        for (const w of pinWins) {
+            const f = w.get_frame_rect();
+            const m = global.display.get_monitor_index_for_rect(f);
+            const overlay = this.overlays.find(o => o._monitor === m);
+            if (!overlay) continue;
+            const wa = workArea(m);
+            const border = new St.Widget({
+                style_class: 'zoomgrid-tile zoomgrid-pinned', reactive: false,
+                x: f.x - wa.x - 3, y: f.y - wa.y - 3, width: f.width + 6, height: f.height + 6,
+            });
+            overlay.add_child(border);
+            this._addBar(w, border, overlay, f.x - wa.x + f.width, f.y - wa.y, true);
+        }
         // gli angoli attivi di Cinnamon devono restare sopra gli overlay
         // le barre sopra tutte le miniature: una finestra vera più grande
         // della sua casella porta la barra sopra la miniatura vicina, che
@@ -1379,7 +1483,15 @@ class ZoomGrid {
     // la regione di input.
     _trackFree(w) {
         if (!w || this.freeSignals.has(w)) return;
-        const upd = () => this._queueApplyRegion();
+        const upd = () => {
+            this._queueApplyRegion();
+            // finestra fissata spostata, ridimensionata, ridotta o chiusa: lo
+            // spazio per le miniature cambia
+            if (this.active && (this.pinnedLaid.has(w) || (this.pinned.has(w) && !w.minimized))) {
+                this.cells = null;
+                this._queueRelayout(SETTLE_MS, false);
+            }
+        };
         const ids = [
             w.connect('position-changed', upd),
             w.connect('size-changed', () => {
@@ -1601,13 +1713,18 @@ class ZoomGrid {
         const wt = this._weight(w);
         add('✕', 'zoomgrid-bar-close', () => this._closeWindow(w));
         add('🗕', '', () => this._minimizeWindow(w));
-        add(this._isPortrait(w) ? '▭' : '▯', '', () => this._toggleOrientation(w));
-        add('−', '', () => this._changeWeight(w, -1));
-        if (WEIGHT_LABEL[wt]) bar.add_child(new St.Label({ style_class: 'zoomgrid-bar-weight', text: WEIGHT_LABEL[wt] }));
-        add('+', '', () => this._changeWeight(w, +1));
-        add('⇄', this.swapFrom === w ? 'zoomgrid-bar-on' : '', () => this._startSwap(w));
-        add('▣', this.solo === w ? 'zoomgrid-bar-on' : '', () => this._toggleSolo(w));
-        add('⛶', '', () => this.exit(w));
+        if (this.pinned.has(w)) {
+            add('📌', 'zoomgrid-bar-on', () => this._togglePin(w));
+        } else {
+            add(this._isPortrait(w) ? '▭' : '▯', '', () => this._toggleOrientation(w));
+            add('−', '', () => this._changeWeight(w, -1));
+            if (WEIGHT_LABEL[wt]) bar.add_child(new St.Label({ style_class: 'zoomgrid-bar-weight', text: WEIGHT_LABEL[wt] }));
+            add('+', '', () => this._changeWeight(w, +1));
+            add('⇄', this.swapFrom === w ? 'zoomgrid-bar-on' : '', () => this._startSwap(w));
+            add('▣', this.solo === w ? 'zoomgrid-bar-on' : '', () => this._toggleSolo(w));
+            add('📌', '', () => this._togglePin(w));
+            add('⛶', '', () => this.exit(w));
+        }
         overlay.add_child(bar);
         const [, bw] = bar.get_preferred_width(-1);
         const [, bh] = bar.get_preferred_height(-1);
