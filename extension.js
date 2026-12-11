@@ -68,6 +68,30 @@ function isTerminal(w) {
     return cls.split(' ').some(c => TERMINAL_RE.test(c));
 }
 
+// ---------- regole per programma ----------
+// Forma e misura minima per tipo di programma, riconosciuto dal nome della
+// finestra (WM_CLASS). Valgono dentro la griglia; ▯ / ▭ le cambiano per una
+// sola finestra. aspect = forma fissa (larghezza/altezza), portrait = verticale.
+const TEXT_RE = /^xed$|gedit|gnome-text-editor|org\.gnome\.texteditor|mousepad|pluma|^kate$|kwrite|^code$|code-oss|vscodium|sublime_text|libreoffice-writer|geany|^zed$/i;
+const PROFILES = [
+    { name: 'remmina', re: /remmina/i, aspect: 16 / 9, minW: 1280, minH: 720 },
+    { name: 'web', re: /brave|chrom|firefox|vivaldi|opera|epiphany|microsoft-edge|librewolf/i, aspect: 16 / 9, minW: 960, minH: 540 },
+    { name: 'testo', test: w => isTerminal(w) || hasClass(w, TEXT_RE), portrait: true, minW: 500, minH: 700 },
+];
+const STRICT_DISTORT = 20;      // una casella di forma diversa da quella fissa pesa tanto di più
+// con finestre a forma fissa sul monitor, le verticali (terminali, testo)
+// prendono la larghezza che avanza: proporzioni provate
+const FLEX_RATIOS = [0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.825, 0.85, 0.875, 0.9, 0.925, 0.95, 0.975, 1];
+
+function hasClass(w, re) {
+    const cls = `${w.get_wm_class() || ''} ${w.get_wm_class_instance() || ''}`;
+    return cls.split(' ').some(c => c && re.test(c));
+}
+
+function profileOf(w) {
+    return PROFILES.find(p => (p.test ? p.test(w) : hasClass(w, p.re))) || null;
+}
+
 // Le finestre massimizzate dicono allows_resize() = false finché restano
 // massimizzate: si possono comunque smassimizzare e ridimensionare.
 function canResize(w) {
@@ -255,7 +279,7 @@ function fillScore(rects, exp = FILL_BALANCE_EXP) {
         const c = r.w / r.h;
         if (c < FILL_MIN_ASPECT || c > FILL_MAX_ASPECT) return -1;
         const wt = it.weight || 1, q = wt * wt, d = Math.log(c / it.pref);
-        cost += q * d * d;
+        cost += q * d * d * (it.strict ? STRICT_DISTORT : 1);
         tot += q;
         const norm = r.w * r.h / q;
         lo = Math.min(lo, norm);
@@ -268,6 +292,21 @@ function fillScore(rects, exp = FILL_BALANCE_EXP) {
 // fixed = true: l'ordine delle miniature l'ha scelto l'utente con ⇄.
 // it.order = posizione nella sequenza (righe: lettura; colonne: per colonna).
 function computeFill(items, area, margin = MARGIN, fixed = false) {
+    const flex = items.filter(it => it.flex);
+    if (!flex.length || !items.some(it => it.strict)) return computeFillOnce(items, area, margin, fixed);
+    let bestR = null, bestS = 0;
+    for (const r of FLEX_RATIOS) {
+        for (const it of flex) it.pref = r;
+        const sc = computeFillOnce(items, area, margin, fixed);
+        if (sc > bestS) { bestS = sc; bestR = r; }
+    }
+    if (bestR === null) return false;
+    for (const it of flex) it.pref = bestR;
+    return computeFillOnce(items, area, margin, fixed);
+}
+
+// Restituisce il punteggio della disposizione migliore, o false.
+function computeFillOnce(items, area, margin = MARGIN, fixed = false) {
     const W = area.width - 2 * margin, H = area.height - 2 * margin;
     const isP = it => it.pref < 1;
     const weighted = items.some(it => (it.weight || 1) !== 1);
@@ -304,7 +343,7 @@ function computeFill(items, area, margin = MARGIN, fixed = false) {
         const r = best.get(it);
         it.rect = { x: area.x + margin + r.x, y: area.y + margin + r.y, w: r.w, h: r.h };
     }
-    return true;
+    return bestScore;
 }
 
 // Toglie il rettangolo h da una lista di rettangoli (regione di input).
@@ -780,7 +819,9 @@ class ZoomGrid {
     // Valgono finché la finestra resta aperta, anche uscendo dalla griglia.
 
     _isPortrait(w) {
-        return this.portrait.has(w) ? this.portrait.get(w) : isTerminal(w);
+        if (this.portrait.has(w)) return this.portrait.get(w);
+        const p = profileOf(w);
+        return p ? !!p.portrait : false;
     }
 
     _weight(w) {
@@ -891,12 +932,39 @@ class ZoomGrid {
         // (altrimenti cambia la distribuzione, la griglia la risposta... loop)
         const wa = workArea(this._homeMon(w));
         let p;
+        const fixed = this._fixedAspect(w);
         if (this._isPortrait(w)) p = TERMINAL_PORTRAIT;
+        else if (fixed) return fixed;
         else if (o.max) p = wa.width / wa.height;
         else p = o.rect.width / o.rect.height;
         // messa orizzontale con ▭ ma era stretta: forma dello schermo
         if (!this._isPortrait(w) && p < 1) p = wa.width / wa.height;
         return p;
+    }
+
+    // Forma fissa del suo programma (16:9 per web e Remmina), se non è
+    // stata messa verticale a mano con ▯.
+    _fixedAspect(w) {
+        const p = profileOf(w);
+        return p && p.aspect && !this._isPortrait(w) ? p.aspect : 0;
+    }
+
+    // Misura minima della finestra vera (regola del programma), dentro wa.
+    // Con forma fissa ingrandisce tenendo la forma.
+    _applyMin(w, tw, th, wa) {
+        const p = profileOf(w);
+        if (!p || !p.minW) return [tw, th];
+        if (this._fixedAspect(w)) {
+            const k = Math.max(1, p.minW / tw, p.minH / th);
+            tw *= k; th *= k;
+            const c = tw / th;
+            if (tw > wa.width) { tw = wa.width; th = tw / c; }
+            if (th > wa.height) { th = wa.height; tw = th * c; }
+        } else {
+            tw = Math.min(wa.width, Math.max(tw, p.minW));
+            th = Math.min(wa.height, Math.max(th, p.minH));
+        }
+        return [Math.round(tw), Math.round(th)];
     }
 
     // Ridimensiona la finestra vera alla forma della sua casella: stessa area
@@ -911,14 +979,14 @@ class ZoomGrid {
         const target = it.target !== undefined ? it.target : this._homeMon(w);
         const wa = workArea(target);
         const home = workArea(this._homeMon(w));
-        const c = it.rect.w / it.rect.h;
+        const c = this._fixedAspect(w) || it.rect.w / it.rect.h;
         const A = Math.min(o.max ? home.width * home.height : o.rect.width * o.rect.height, wa.width * wa.height);
         let tw = Math.sqrt(A * c), th = Math.sqrt(A / c);
         const minW = Math.max(MIN_WIDTH, it.rect.w / maxScale);
         if (tw < minW) { tw = minW; th = tw / c; }
         if (tw > wa.width) { tw = wa.width; th = tw / c; }
         if (th > wa.height) { th = wa.height; tw = th * c; }
-        tw = Math.round(tw); th = Math.round(th);
+        [tw, th] = this._applyMin(w, tw, th, wa);
         const f = w.get_frame_rect();
         const cur = global.display.get_monitor_index_for_rect(f);
         if (Math.abs(f.width - tw) <= RESIZE_TOLERANCE && Math.abs(f.height - th) <= RESIZE_TOLERANCE &&
@@ -1043,6 +1111,8 @@ class ZoomGrid {
                 // quella del momento (altrimenti cambia a ogni ridimensionamento)
                 it.pref = canResize(w) ? this._fillPref(w) : it.aspect;
                 it.aspect = it.pref;
+                it.strict = canResize(w) && !!this._fixedAspect(w);
+                it.flex = canResize(w) && this._isPortrait(w);
                 // area di prima del modo Riempi: non cambia mentre si ridimensiona
                 const o = this._fillOrigOf(w);
                 const A = o.rect.width * o.rect.height;
@@ -1249,7 +1319,10 @@ class ZoomGrid {
             return Clutter.EVENT_PROPAGATE;
         // solo click finiti sui nostri overlay (non pannelli, menu, ...)
         let a = event.get_source();
-        while (a && !this.overlays.includes(a)) a = a.get_parent();
+        while (a && !this.overlays.includes(a)) {
+            if (a._zoomgridBar) return Clutter.EVENT_PROPAGATE;   // click sulla barra comandi: è suo
+            a = a.get_parent();
+        }
         if (!a) return Clutter.EVENT_PROPAGATE;
         const [x, y] = event.get_coords();
         const inside = w => {
@@ -1270,8 +1343,27 @@ class ZoomGrid {
         if (!this._origSetRegion) return;
         let rects = this.inputRects || [];
         for (const f of this._freeRects()) rects = subtractRect(rects, f);
+        // la barra comandi vince sempre: finestrelle volanti del programma
+        // sotto (tooltip "Nuova scheda" di Brave, anteprime delle tab...)
+        // non devono bucarla, altrimenti il click finisce al programma
+        rects = rects.concat(this._barRects());
         if (hole) rects = subtractRect(rects, hole);
         this._origSetRegion.call(global, rects);
+    }
+
+    // Rettangoli delle barre comandi visibili (coordinate dello schermo).
+    _barRects() {
+        const out = [];
+        for (const ov of this.overlays) {
+            for (const c of ov.get_children()) {
+                if (!c._zoomgridBar || !c.get_paint_visibility()) continue;
+                const [x, y] = c.get_transformed_position();
+                const [w, h] = c.get_transformed_size();
+                if ([x, y, w, h].some(isNaN) || w <= 0 || h <= 0) continue;
+                out.push(new Meta.Rectangle({ x: Math.round(x), y: Math.round(y), width: Math.round(w), height: Math.round(h) }));
+            }
+        }
+        return out;
     }
 
     _queueApplyRegion() {
@@ -1329,8 +1421,20 @@ class ZoomGrid {
     _placeReal(it, overlay, area) {
         const w = it.win, actor = w.get_compositor_private();
         if (!actor) return;
-        const x = Math.round(it.rect.x), y = Math.round(it.rect.y);
-        const wd = Math.round(it.rect.w), ht = Math.round(it.rect.h);
+        let wd = it.rect.w, ht = it.rect.h;
+        // forma fissa (16:9): la più grande che sta nella casella
+        const fa = this._fixedAspect(w);
+        if (fa) { if (wd / ht > fa) wd = ht * fa; else ht = wd / fa; }
+        // area di lavoro del monitor della casella (non per forza quello di adesso)
+        const cellMon = global.display.get_monitor_index_for_rect(new Meta.Rectangle({
+            x: Math.round(it.rect.x), y: Math.round(it.rect.y),
+            width: Math.max(1, Math.round(it.rect.w)), height: Math.max(1, Math.round(it.rect.h)) }));
+        const wa0 = workArea(cellMon >= 0 ? cellMon : w.get_monitor());
+        [wd, ht] = this._applyMin(w, wd, ht, wa0);
+        wd = Math.round(wd); ht = Math.round(ht);
+        // centrata sulla casella, dentro l'area di lavoro
+        const x = Math.round(Math.max(wa0.x, Math.min(wa0.x + wa0.width - wd, it.rect.x + (it.rect.w - wd) / 2)));
+        const y = Math.round(Math.max(wa0.y, Math.min(wa0.y + wa0.height - ht, it.rect.y + (it.rect.h - ht) / 2)));
         this._fillOrigOf(w);   // all'uscita torna com'era
         actor.remove_all_transitions();
         actor.set_scale(1, 1);
@@ -1483,6 +1587,7 @@ class ZoomGrid {
     // always = true: sempre visibile (finestra attiva, che non ha miniatura)
     _addBar(w, tile, overlay, right, top, always = false) {
         const bar = new St.BoxLayout({ style_class: 'zoomgrid-bar', reactive: true, track_hover: true });
+        bar._zoomgridBar = true;
         const add = (label, cls, action) => {
             const b = new St.Button({ style_class: `zoomgrid-bar-btn ${cls}`, label, reactive: true });
             b.connect('button-press-event', (_a, event) => {
