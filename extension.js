@@ -934,6 +934,34 @@ class ZoomGrid {
         this._relayout();
     }
 
+    // Frecce nella barra: la miniatura va su un altro schermo, solo nella
+    // griglia (come ⇄: la finestra vera all'uscita resta/torna dov'era).
+    // Le caselle si ricalcolano; Super+Tab torna alla disposizione automatica.
+    _moveToMon(w, m) {
+        this._cancelSwap();
+        this.cells = null;
+        if (this.solo === w) this.solo = null;
+        this._rememberWindow(w);
+        this.pinMon.set(w, m);
+        this._relayout();
+    }
+
+    // Schermi verso cui spostare la miniatura che sta sullo schermo from:
+    // [etichetta, monitor]. Più schermi nella stessa direzione: il più vicino
+    // ←, il successivo ←←, ... (in ordine di posizione, da sinistra a destra).
+    _moveTargets(from) {
+        const all = Main.layoutManager.monitors, c = m => all[m].x + all[m].width / 2 + (all[m].y + all[m].height / 2) * 1e-3;
+        const ms = (this.moveMons || []).filter(m => m !== from && all[m] && all[from]);
+        const dist = m => Math.hypot(all[m].x + all[m].width / 2 - all[from].x - all[from].width / 2,
+                                     all[m].y + all[m].height / 2 - all[from].y - all[from].height / 2);
+        const out = ms.map(m => {
+            const a = arrowTo(from, m);
+            const n = 1 + ms.filter(o => o !== m && arrowTo(from, o) === a && dist(o) < dist(m)).length;
+            return [a.repeat(n), m];
+        });
+        return out.sort((p, q) => c(p[1]) - c(q[1]));
+    }
+
     // ---------- modo Riempi: finestre vere ----------
 
     // Grandezza da rimettere all'uscita: presa la prima volta che il modo
@@ -1216,6 +1244,7 @@ class ZoomGrid {
         const soloIt = this.solo && allMons.length > 1 && allMons.includes(this.soloMon)
             ? items.find(it => it.win === this.solo) : null;
         const monitors = soloIt ? allMons.filter(m => m !== this.soloMon) : allMons;
+        this.moveMons = monitors;   // schermi verso cui le frecce della barra spostano
         const rest = soloIt ? items.filter(it => it !== soloIt) : items;
         const assign = this.spread || soloIt || pinBlocked ? distribute(rest, monitors) : null;
         const byMon = new Map();
@@ -1694,7 +1723,8 @@ class ZoomGrid {
 
     // Barra di icone a cavallo del bordo alto, a destra; compare passando
     // sopra la miniatura: ✕ chiudi, ▯/▭ forma, − + importanza, ⇄ scambia di
-    // posto con un'altra miniatura, ▣ monitor intero, ⛶ schermo intero.
+    // posto con un'altra miniatura, ← → ↑ ↓ vai su un altro schermo,
+    // ▣ monitor intero, ⛶ schermo intero.
     // (sulla finestra selezionata copre i suoi pulsanti, che la barra rifà)
     // always = true: sempre visibile (finestra attiva, che non ha miniatura)
     _addBar(w, tile, overlay, right, top, always = false) {
@@ -1721,6 +1751,8 @@ class ZoomGrid {
             if (WEIGHT_LABEL[wt]) bar.add_child(new St.Label({ style_class: 'zoomgrid-bar-weight', text: WEIGHT_LABEL[wt] }));
             add('+', '', () => this._changeWeight(w, +1));
             add('⇄', this.swapFrom === w ? 'zoomgrid-bar-on' : '', () => this._startSwap(w));
+            for (const [label, m] of this._moveTargets(overlay._monitor))
+                add(label, 'zoomgrid-bar-move', () => this._moveToMon(w, m));
             add('▣', this.solo === w ? 'zoomgrid-bar-on' : '', () => this._toggleSolo(w));
             add('📌', '', () => this._togglePin(w));
             add('⛶', '', () => this.exit(w));

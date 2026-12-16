@@ -63,3 +63,4 @@
 .zoomgrid-tile.zoomgrid-pinned {
   border-color: rgba(80, 200, 120, 0.85);
 }
+.zoomgrid-bar-btn.zoomgrid-bar-move { color: #ffc864; font-weight: bold; }
